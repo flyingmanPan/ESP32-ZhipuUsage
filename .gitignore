@@ -1,0 +1,17 @@
+.pio/
+.vscode/
+build/
+tmp/
+*.tmp
+*.bak
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+
+secrets.h
+
+.DS_Store
+Thumbs.db
+desktop.ini
