@@ -40,6 +40,8 @@
 
 ## 需要什么硬件
 
+> **淘宝硬件套装链接：** [ESP32 + ILI9341 TFT 屏幕套装](https://item.taobao.com/item.htm?id=818821158003)
+
 - 一块 ESP32 开发板
 - 一块 ILI9341 240×320 TFT 屏幕（SPI 接口）
 

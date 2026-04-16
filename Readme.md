@@ -6,6 +6,8 @@ ESP32 + ILI9341 TFT monitor for [Zhipu AI](https://open.bigmodel.cn) / [Z.ai](ht
 
 ## Hardware
 
+> **Buy the hardware kit on Taobao:** [ESP32 + ILI9341 TFT Display Kit](https://item.taobao.com/item.htm?id=818821158003)
+
 | Component | Pin |
 |-----------|-----|
 | ESP32 DevKit | — |

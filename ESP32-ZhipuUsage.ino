@@ -85,10 +85,10 @@ static int FH_SM;
 
 static int Y_HLINE1;
 static int Y_TOKEN_HDR;
+static int Y_TOKEN_PCT;
 static int Y_TOKEN_BAR;
 static int Y_HLINE2;
 static int Y_MCP_HDR;
-static int Y_MCP_BAR;
 static int Y_HLINE3;
 static int Y_MODEL_HDR;
 static int Y_MODEL_LIST;
@@ -121,9 +121,13 @@ static long long g_hourly_tokens[CHART_SLOTS];
 static int g_hourly_count = 0;
 static long long g_hourly_max = 0;
 
-unsigned long lastRefresh = 0;
+static int g_last_refresh_min = -1;
 unsigned long lastHeartbeat = 0;
-const unsigned long refreshInterval = 60000;
+
+#define BOOT_PIN 0
+static int g_rotation = 2;
+static bool g_last_boot = HIGH;
+static unsigned long g_boot_press_ms = 0;
 
 void calcLayout()
 {
@@ -139,6 +143,8 @@ void calcLayout()
 
   Y_TOKEN_HDR = y;
   y += FH_SM + 1;
+  Y_TOKEN_PCT = y;
+  y += FH_SM + 1;
   Y_TOKEN_BAR = y;
   y += 14;
   Y_HLINE2 = y;
@@ -146,8 +152,6 @@ void calcLayout()
 
   Y_MCP_HDR = y;
   y += FH_SM + 1;
-  Y_MCP_BAR = y;
-  y += 14;
   Y_HLINE3 = y;
   y += 3;
 
@@ -234,27 +238,18 @@ void updateData()
   drawTextRight(238, 4, g_level, FONT_SM, COLOR_WARN);
 
   updateResetBuf();
-  tft.setTextFont(FONT_SM);
-  tft.setTextColor(COLOR_BG, COLOR_BG);
-  tft.setTextDatum(top_right);
-  tft.drawString("                              ", 238, Y_TOKEN_HDR);
-
-  if (g_reset_buf[0])
-    drawTextRight(238, Y_TOKEN_HDR, g_reset_buf, FONT_SM, COLOR_WARN);
+  tft.fillRect(2, Y_TOKEN_PCT, 236, FH_SM, COLOR_BG);
 
   if (g_token_pct >= 0)
   {
     char pct_buf[16];
     snprintf(pct_buf, sizeof(pct_buf), "%d%%", g_token_pct);
     uint16_t bc = getBarColor(g_token_pct);
-    tft.setTextFont(FONT_SM);
-    tft.setTextColor(bc, COLOR_BG);
-    tft.setTextDatum(top_right);
-    int rw = 0;
-    if (g_reset_buf[0])
-      rw = tft.textWidth(g_reset_buf) + 6;
-    tft.drawString(pct_buf, 238 - rw, Y_TOKEN_HDR);
+    drawText(2, Y_TOKEN_PCT, pct_buf, FONT_SM, bc);
   }
+
+  if (g_reset_buf[0])
+    drawTextRight(238, Y_TOKEN_PCT, g_reset_buf, FONT_SM, COLOR_WARN);
 
   if (g_token_pct >= 0)
   {
@@ -266,21 +261,10 @@ void updateData()
     tft.drawRect(2, Y_TOKEN_BAR, 236, 12, COLOR_DIM);
   }
 
-  tft.setTextFont(FONT_SM);
-  tft.setTextColor(COLOR_BG, COLOR_BG);
-  tft.setTextDatum(top_right);
-  tft.drawString("                 ", 238, Y_MCP_HDR);
-  drawTextRight(238, Y_MCP_HDR, g_mcp_pct_text, FONT_SM, COLOR_DIM);
-
-  if (g_mcp_pct >= 0)
-  {
-    uint16_t bc = getBarColor(g_mcp_pct);
-    tft.fillRect(2, Y_MCP_BAR, 236, 10, COLOR_BAR_BG);
-    int fillW = (int)((long)236 * g_mcp_pct / 100);
-    if (fillW > 0)
-      tft.fillRect(2, Y_MCP_BAR, fillW, 10, bc);
-    tft.drawRect(2, Y_MCP_BAR, 236, 10, COLOR_DIM);
-  }
+  tft.fillRect(2, Y_MCP_HDR, 236, FH_SM, COLOR_BG);
+  drawText(2, Y_MCP_HDR, "-- MCP (1 Month) --", FONT_SM, COLOR_DIM);
+  if (g_mcp_pct_text[0])
+    drawTextRight(238, Y_MCP_HDR, g_mcp_pct_text, FONT_SM, COLOR_DIM);
 
   tft.fillRect(2, Y_MODEL_LIST, 236, Y_MODEL_END - Y_MODEL_LIST, COLOR_BG);
 
@@ -437,7 +421,7 @@ bool fetch_quota_limit()
       g_mcp_pct = pct;
       int usage = lim["usage"];
       int current = lim["currentValue"];
-      snprintf(g_mcp_pct_text, sizeof(g_mcp_pct_text), "%d/%d (%d%%)", current, usage, pct);
+      snprintf(g_mcp_pct_text, sizeof(g_mcp_pct_text), "%d/%d", current, usage);
     }
   }
 
@@ -633,9 +617,17 @@ void setup()
   else
     Serial.println("NTP FAIL");
 
+  pinMode(BOOT_PIN, INPUT_PULLUP);
+
   Serial.printf("Free heap before fetch: %u\n", ESP.getFreeHeap());
   fetch_all();
   Serial.printf("Free heap after fetch: %u\n", ESP.getFreeHeap());
+
+  {
+    struct tm init_tm;
+    if (getLocalTime(&init_tm))
+      g_last_refresh_min = init_tm.tm_min;
+  }
 }
 
 void updateClock()
@@ -655,11 +647,27 @@ void loop()
     Serial.printf("[loop] heap=%u wifi=%d\n", ESP.getFreeHeap(), WiFi.status());
   }
 
-  if (WiFi.status() == WL_CONNECTED && millis() - lastRefresh > refreshInterval)
+  struct tm ti;
+  if (WiFi.status() == WL_CONNECTED && getLocalTime(&ti))
   {
-    lastRefresh = millis();
-    fetch_all();
+    if (ti.tm_min != g_last_refresh_min)
+    {
+      g_last_refresh_min = ti.tm_min;
+      fetch_all();
+    }
   }
+
+  bool bootNow = digitalRead(BOOT_PIN);
+  if (bootNow == LOW && g_last_boot == HIGH && millis() - g_boot_press_ms > 300)
+  {
+    g_boot_press_ms = millis();
+    g_rotation = (g_rotation == 2) ? 0 : 2;
+    tft.setRotation(g_rotation);
+    calcLayout();
+    drawLayout();
+    updateData();
+  }
+  g_last_boot = bootNow;
 
   tft.startWrite();
   drawTextRight(238, Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
