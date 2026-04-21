@@ -121,7 +121,6 @@ static long long g_hourly_tokens[CHART_SLOTS];
 static int g_hourly_count = 0;
 static long long g_hourly_max = 0;
 
-static int g_last_refresh_min = -1;
 unsigned long lastHeartbeat = 0;
 
 #define BOOT_PIN 0
@@ -171,7 +170,22 @@ static float g_gh_month_gross[GH_MAX_MONTHS];
 static int   g_gh_month_count = 0;
 static bool  g_gh_loaded = false;
 static char  g_gh_time_buf[32] = "";
-static unsigned long g_gh_last_fetch_ms = 0;
+
+enum FetchPhase {
+  PH_IDLE,
+  PH_QUOTA,
+  PH_MODEL,
+  PH_VLLM_MAIN,
+  PH_GH_PREM,
+  PH_GH_BILL
+};
+
+static FetchPhase g_phase = PH_QUOTA;
+static unsigned long g_phase_enter_ms = 0;
+#define PHASE_TIMEOUT_MS 6000
+#define CYCLE_INTERVAL_MS 60000
+static unsigned long g_next_cycle_ms = 0;
+static unsigned long g_vllm_fast_ms = 0;
 
 static int GH_Y_HLINE1;
 static int GH_Y_TOTAL;
@@ -802,7 +816,7 @@ bool fetch_quota_limit()
   http.addHeader("Authorization", authToken);
   http.addHeader("Accept-Language", "en-US,en");
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(10000);
+  http.setTimeout(5000);
 
   int code = http.GET();
   Serial.printf("[quota] HTTP code: %d\n", code);
@@ -905,7 +919,7 @@ bool fetch_model_usage()
   http.addHeader("Authorization", authToken);
   http.addHeader("Accept-Language", "en-US,en");
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(10000);
+  http.setTimeout(5000);
 
   int code = http.GET();
   Serial.printf("[model] HTTP code: %d\n", code);
@@ -1013,7 +1027,7 @@ bool fetch_vllm_metrics()
     Serial.println("[vllm] http.begin() FAILED");
     return false;
   }
-  http.setTimeout(10000);
+  http.setTimeout(5000);
 
   int code = http.GET();
   Serial.printf("[vllm] HTTP code: %d\n", code);
@@ -1155,7 +1169,7 @@ bool fetch_gh_premium()
   http.addHeader("Authorization", String("Bearer ") + String(ghToken));
   http.addHeader("X-GitHub-Api-Version", "2026-03-10");
   http.addHeader("Accept", "application/vnd.github+json");
-  http.setTimeout(15000);
+  http.setTimeout(5000);
 
   int code = http.GET();
   Serial.printf("[gh] HTTP code: %d\n", code);
@@ -1232,7 +1246,7 @@ bool fetch_gh_billing()
   http.addHeader("Authorization", String("Bearer ") + String(ghToken));
   http.addHeader("X-GitHub-Api-Version", "2026-03-10");
   http.addHeader("Accept", "application/vnd.github+json");
-  http.setTimeout(15000);
+  http.setTimeout(5000);
 
   int code = http.GET();
   Serial.printf("[gh_bill] HTTP code: %d\n", code);
@@ -1294,75 +1308,153 @@ bool fetch_gh_billing()
   return true;
 }
 
-void fetch_all()
+void nextPhase()
 {
-  Serial.println("==== fetch_all START ====");
-
-  bool ok1 = fetch_quota_limit();
-  Serial.printf("  quota => %s\n", ok1 ? "OK" : "FAIL");
-
-  bool ok2 = fetch_model_usage();
-  Serial.printf("  model => %s\n", ok2 ? "OK" : "FAIL");
-
-  if (ok1 || ok2)
+  switch (g_phase)
   {
-    g_data_loaded = true;
-    struct tm ti;
-    if (getLocalTime(&ti))
-      snprintf(g_time_buf, sizeof(g_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+  case PH_QUOTA:
+    g_phase = PH_MODEL;
+    g_phase_enter_ms = millis();
+    break;
+  case PH_MODEL:
+    g_phase = PH_VLLM_MAIN;
+    g_phase_enter_ms = millis();
+    break;
+  case PH_VLLM_MAIN:
+    g_phase = PH_GH_PREM;
+    g_phase_enter_ms = millis();
+    break;
+  case PH_GH_PREM:
+    g_phase = PH_GH_BILL;
+    g_phase_enter_ms = millis();
+    break;
+  case PH_GH_BILL:
+    g_phase = PH_IDLE;
+    g_next_cycle_ms = millis() + CYCLE_INTERVAL_MS;
+    Serial.println("==== fetch cycle END ====");
+    break;
+  default:
+    g_phase = PH_IDLE;
+    break;
+  }
+}
+
+void fetchTick()
+{
+  if (g_phase == PH_IDLE)
+    return;
+
+  if (millis() - g_phase_enter_ms > PHASE_TIMEOUT_MS)
+  {
+    Serial.printf("[fetch] phase %d TIMEOUT\n", g_phase);
+    nextPhase();
+    return;
+  }
+
+  switch (g_phase)
+  {
+  case PH_QUOTA:
+  {
+    bool ok = fetch_quota_limit();
+    Serial.printf("  quota => %s\n", ok ? "OK" : "FAIL");
+    if (ok)
+    {
+      g_data_loaded = true;
+      struct tm ti;
+      if (getLocalTime(&ti))
+        snprintf(g_time_buf, sizeof(g_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+      else
+        snprintf(g_time_buf, sizeof(g_time_buf), "updated");
+    }
     else
-      snprintf(g_time_buf, sizeof(g_time_buf), "updated");
+    {
+      snprintf(g_time_buf, sizeof(g_time_buf), "fetch failed");
+    }
+    if (g_page == 0)
+      updateData();
+    nextPhase();
+    break;
   }
-  else
+  case PH_MODEL:
   {
-    snprintf(g_time_buf, sizeof(g_time_buf), "fetch failed");
+    bool ok = fetch_model_usage();
+    Serial.printf("  model => %s\n", ok ? "OK" : "FAIL");
+    if (ok)
+    {
+      g_data_loaded = true;
+      struct tm ti;
+      if (getLocalTime(&ti))
+        snprintf(g_time_buf, sizeof(g_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+    }
+    if (g_page == 0)
+      updateData();
+    nextPhase();
+    break;
   }
-
-  bool ok3 = fetch_vllm_metrics();
-  Serial.printf("  vllm => %s\n", ok3 ? "OK" : "FAIL");
-
-  if (ok3)
+  case PH_VLLM_MAIN:
   {
-    g_vllm_loaded = true;
-    struct tm ti;
-    if (getLocalTime(&ti))
-      snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+    bool ok = fetch_vllm_metrics();
+    Serial.printf("  vllm_main => %s\n", ok ? "OK" : "FAIL");
+    if (ok)
+    {
+      g_vllm_loaded = true;
+      struct tm ti;
+      if (getLocalTime(&ti))
+        snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+      else
+        snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated");
+    }
     else
-      snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated");
+    {
+      snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "fetch failed");
+    }
+    if (g_page == 1)
+      updateDataVllm();
+    nextPhase();
+    break;
   }
-  else
+  case PH_GH_PREM:
   {
-    snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "fetch failed");
+    bool ok = fetch_gh_premium();
+    Serial.printf("  gh_premium => %s\n", ok ? "OK" : "FAIL");
+    if (ok)
+    {
+      g_gh_loaded = true;
+      struct tm ti;
+      if (getLocalTime(&ti))
+        snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+      else
+        snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated");
+    }
+    if (g_page == 2)
+      updateDataGh();
+    nextPhase();
+    break;
   }
-
-  bool ok4 = fetch_gh_premium();
-  Serial.printf("  gh_premium => %s\n", ok4 ? "OK" : "FAIL");
-
-  bool ok5 = fetch_gh_billing();
-  Serial.printf("  gh_billing => %s\n", ok5 ? "OK" : "FAIL");
-
-  if (ok4 || ok5)
+  case PH_GH_BILL:
   {
-    g_gh_loaded = true;
-    struct tm ti;
-    if (getLocalTime(&ti))
-      snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
-    else
-      snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated");
+    bool ok = fetch_gh_billing();
+    Serial.printf("  gh_billing => %s\n", ok ? "OK" : "FAIL");
+    if (ok)
+    {
+      g_gh_loaded = true;
+      struct tm ti;
+      if (getLocalTime(&ti))
+        snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+    }
+    else if (!g_gh_loaded)
+    {
+      snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "fetch failed");
+    }
+    if (g_page == 2)
+      updateDataGh();
+    nextPhase();
+    break;
   }
-  else
-  {
-    snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "fetch failed");
+  default:
+    g_phase = PH_IDLE;
+    break;
   }
-
-  if (g_page == 0)
-    updateData();
-  else if (g_page == 1)
-    updateDataVllm();
-  else
-    updateDataGh();
-
-  Serial.println("==== fetch_all END ====");
 }
 
 void connect_wifi()
@@ -1418,14 +1510,9 @@ void setup()
   g_page_switch_ms = millis();
 
   Serial.printf("Free heap before fetch: %u\n", ESP.getFreeHeap());
-  fetch_all();
-  Serial.printf("Free heap after fetch: %u\n", ESP.getFreeHeap());
-
-  {
-    struct tm init_tm;
-    if (getLocalTime(&init_tm))
-      g_last_refresh_min = init_tm.tm_min;
-  }
+  g_phase = PH_QUOTA;
+  g_phase_enter_ms = millis();
+  Serial.printf("Free heap after init: %u\n", ESP.getFreeHeap());
 }
 
 void updateClock()
@@ -1461,22 +1548,22 @@ void loop()
   if (millis() - lastHeartbeat > 10000)
   {
     lastHeartbeat = millis();
-    Serial.printf("[loop] heap=%u wifi=%d page=%d\n", ESP.getFreeHeap(), WiFi.status(), g_page);
+    Serial.printf("[loop] heap=%u wifi=%d page=%d phase=%d\n", ESP.getFreeHeap(), WiFi.status(), g_page, g_phase);
   }
 
-  struct tm ti;
-  if (WiFi.status() == WL_CONNECTED && getLocalTime(&ti))
+  if (g_phase == PH_IDLE && WiFi.status() == WL_CONNECTED && millis() >= g_next_cycle_ms)
   {
-    if (ti.tm_min != g_last_refresh_min)
-    {
-      g_last_refresh_min = ti.tm_min;
-      fetch_all();
-    }
+    Serial.println("==== fetch cycle START ====");
+    g_phase = PH_QUOTA;
+    g_phase_enter_ms = millis();
   }
 
-  if (g_page == 1 && g_vllm_loaded && millis() - g_gh_last_fetch_ms >= VLLM_REFRESH_MS)
+  fetchTick();
+
+  if (g_page == 1 && g_vllm_loaded && g_phase == PH_IDLE &&
+      millis() - g_vllm_fast_ms >= VLLM_REFRESH_MS)
   {
-    g_gh_last_fetch_ms = millis();
+    g_vllm_fast_ms = millis();
     if (fetch_vllm_metrics())
     {
       struct tm vti;
@@ -1511,14 +1598,21 @@ void loop()
   }
   g_last_boot = bootNow;
 
-  tft.startWrite();
-  if (g_page == 0)
-    drawTextRight(238, Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
-  else if (g_page == 1)
-    drawTextRight(238, VLLM_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
-  else
-    drawTextRight(238, GH_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
-  tft.endWrite();
+  {
+    static unsigned long s_clock_disp_ms = 0;
+    if (millis() - s_clock_disp_ms >= 500)
+    {
+      s_clock_disp_ms = millis();
+      tft.startWrite();
+      if (g_page == 0)
+        drawTextRight(238, Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+      else if (g_page == 1)
+        drawTextRight(238, VLLM_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+      else
+        drawTextRight(238, GH_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+      tft.endWrite();
+    }
+  }
 
-  delay(1000);
+  delay(100);
 }
