@@ -125,9 +125,76 @@ static int g_last_refresh_min = -1;
 unsigned long lastHeartbeat = 0;
 
 #define BOOT_PIN 0
-static int g_rotation = 2;
+static int g_rotation = 0;
 static bool g_last_boot = HIGH;
 static unsigned long g_boot_press_ms = 0;
+
+static int g_page = 0;
+static unsigned long g_page_switch_ms = 0;
+#define PAGE_SWITCH_MS 30000
+#define VLLM_REFRESH_MS 3000
+
+static int   g_vllm_running = -1;
+static int   g_vllm_waiting = -1;
+static float g_vllm_kv_pct = -1;
+static long long g_vllm_prompt_tokens = -1;
+static long long g_vllm_gen_tokens = -1;
+static int   g_vllm_requests = -1;
+static float g_vllm_prefix_hit_rate = -1;
+static char  g_vllm_model[32] = "";
+static bool  g_vllm_loaded = false;
+static char  g_vllm_time_buf[32] = "";
+
+static float g_vllm_ttft_sum = -1;
+static float g_vllm_ttft_count = -1;
+static float g_vllm_itl_sum = -1;
+static float g_vllm_itl_count = -1;
+static float g_vllm_e2e_sum = -1;
+static float g_vllm_e2e_count = -1;
+static float g_vllm_prefill_sum = -1;
+static float g_vllm_prefill_count = -1;
+static float g_vllm_decode_sum = -1;
+static float g_vllm_decode_count = -1;
+
+#define GH_MAX_MODELS 6
+#define GH_MAX_MONTHS 4
+
+static float g_gh_total_requests = -1;
+static float g_gh_total_gross = -1;
+static char  g_gh_model_names[GH_MAX_MODELS][24];
+static float g_gh_model_qty[GH_MAX_MODELS];
+static float g_gh_model_gross[GH_MAX_MODELS];
+static int   g_gh_model_count = 0;
+static char  g_gh_months[GH_MAX_MONTHS][8];
+static float g_gh_month_qty[GH_MAX_MONTHS];
+static float g_gh_month_gross[GH_MAX_MONTHS];
+static int   g_gh_month_count = 0;
+static bool  g_gh_loaded = false;
+static char  g_gh_time_buf[32] = "";
+static unsigned long g_gh_last_fetch_ms = 0;
+
+static int GH_Y_HLINE1;
+static int GH_Y_TOTAL;
+static int GH_Y_HLINE2;
+static int GH_Y_MODEL_HDR;
+static int GH_Y_MODEL_LIST;
+static int GH_Y_HLINE3;
+static int GH_Y_TREND_HDR;
+static int GH_Y_TREND_LIST;
+static int GH_Y_STATUS;
+
+static int VLLM_Y_HLINE1;
+static int VLLM_Y_RUN;
+static int VLLM_Y_WAIT;
+static int VLLM_Y_HLINE2;
+static int VLLM_Y_KV_HDR;
+static int VLLM_Y_KV_PCT;
+static int VLLM_Y_KV_BAR;
+static int VLLM_Y_HLINE3;
+static int VLLM_Y_TOKENS;
+static int VLLM_Y_HLINE4;
+static int VLLM_Y_LATENCY;
+static int VLLM_Y_STATUS;
 
 void calcLayout()
 {
@@ -164,6 +231,74 @@ void calcLayout()
   Y_CHART = Y_HLINE4 + 2;
   Y_STATUS = 320 - FH_SM - 2;
   Y_CHART_H = Y_STATUS - 4 - Y_CHART;
+}
+
+void calcLayoutVllm()
+{
+  tft.setTextFont(FONT_MD);
+  FH_MD = tft.fontHeight();
+  tft.setTextFont(FONT_SM);
+  FH_SM = tft.fontHeight();
+
+  int y = 2;
+  y += FH_MD + 2;
+  VLLM_Y_HLINE1 = y;
+  y += 3;
+
+  VLLM_Y_RUN = y;
+  y += FH_SM + 1;
+  VLLM_Y_WAIT = y;
+  y += FH_SM + 1;
+  VLLM_Y_HLINE2 = y;
+  y += 3;
+
+  VLLM_Y_KV_HDR = y;
+  y += FH_SM + 1;
+  VLLM_Y_KV_PCT = y;
+  y += FH_SM + 1;
+  VLLM_Y_KV_BAR = y;
+  y += 14;
+  VLLM_Y_HLINE3 = y;
+  y += 3;
+
+  VLLM_Y_TOKENS = y;
+  y += 4 * FH_SM + 2;
+  VLLM_Y_HLINE4 = y;
+  y += 3;
+
+  VLLM_Y_LATENCY = y;
+  VLLM_Y_STATUS = 320 - FH_SM - 2;
+}
+
+void calcLayoutGh()
+{
+  tft.setTextFont(FONT_MD);
+  FH_MD = tft.fontHeight();
+  tft.setTextFont(FONT_SM);
+  FH_SM = tft.fontHeight();
+
+  int y = 2;
+  y += FH_MD + 2;
+  GH_Y_HLINE1 = y;
+  y += 3;
+
+  GH_Y_TOTAL = y;
+  y += FH_SM + 1;
+  GH_Y_HLINE2 = y;
+  y += 3;
+
+  GH_Y_MODEL_HDR = y;
+  y += FH_SM + 1;
+  GH_Y_MODEL_LIST = y;
+  y += GH_MAX_MODELS * FH_SM;
+  GH_Y_HLINE3 = y;
+  y += 3;
+
+  GH_Y_TREND_HDR = y;
+  y += FH_SM + 1;
+  GH_Y_TREND_LIST = y;
+  y += GH_MAX_MONTHS * FH_SM + 6;
+  GH_Y_STATUS = 320 - FH_SM - 2;
 }
 
 void drawText(int x, int y, const char *text, int fontId = FONT_SM, uint16_t color = COLOR_FG)
@@ -227,6 +362,298 @@ void drawLayout()
   drawText(2, Y_MODEL_HDR, "-- Models (25h) --", FONT_SM, COLOR_DIM);
   tft.drawFastHLine(0, Y_HLINE4, 240, COLOR_DIM);
   tft.drawFastHLine(0, Y_STATUS - 4, 240, COLOR_DIM);
+
+  tft.endWrite();
+}
+
+void drawLayoutVllm()
+{
+  tft.fillScreen(COLOR_BG);
+  tft.startWrite();
+
+  drawText(2, 2, "vLLM Monitor", FONT_MD);
+  tft.drawFastHLine(0, VLLM_Y_HLINE1, 240, COLOR_DIM);
+  tft.drawFastHLine(0, VLLM_Y_HLINE2, 240, COLOR_DIM);
+  drawText(2, VLLM_Y_KV_HDR, "-- KV Cache --", FONT_SM, COLOR_DIM);
+  tft.drawFastHLine(0, VLLM_Y_HLINE3, 240, COLOR_DIM);
+  tft.drawFastHLine(0, VLLM_Y_HLINE4, 240, COLOR_DIM);
+  drawText(2, VLLM_Y_LATENCY, "-- Latency (avg) --", FONT_SM, COLOR_DIM);
+  tft.drawFastHLine(0, VLLM_Y_STATUS - 4, 240, COLOR_DIM);
+
+  tft.endWrite();
+}
+
+void drawLayoutGh()
+{
+  tft.fillScreen(COLOR_BG);
+  tft.startWrite();
+
+  drawText(2, 2, "Copilot Pro", FONT_MD);
+  tft.drawFastHLine(0, GH_Y_HLINE1, 240, COLOR_DIM);
+  tft.drawFastHLine(0, GH_Y_HLINE2, 240, COLOR_DIM);
+  drawText(2, GH_Y_MODEL_HDR, "-- Models (this month) --", FONT_SM, COLOR_DIM);
+  tft.drawFastHLine(0, GH_Y_HLINE3, 240, COLOR_DIM);
+  drawText(2, GH_Y_TREND_HDR, "-- Monthly Trend --", FONT_SM, COLOR_DIM);
+  tft.drawFastHLine(0, GH_Y_STATUS - 4, 240, COLOR_DIM);
+
+  tft.endWrite();
+}
+
+void updateDataGh()
+{
+  tft.startWrite();
+
+  tft.fillRect(2, GH_Y_TOTAL, 236, FH_SM, COLOR_BG);
+  if (g_gh_total_requests >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Requests   %.0f", g_gh_total_requests);
+    drawText(2, GH_Y_TOTAL, buf, FONT_SM, COLOR_ACCENT);
+    if (g_gh_total_gross >= 0)
+    {
+      char buf2[16];
+      snprintf(buf2, sizeof(buf2), "$%.2f", g_gh_total_gross);
+      drawTextRight(238, GH_Y_TOTAL, buf2, FONT_SM, COLOR_DIM);
+    }
+  }
+  else
+  {
+    drawText(2, GH_Y_TOTAL, "Requests   --", FONT_SM, COLOR_DIM);
+  }
+
+  tft.fillRect(2, GH_Y_MODEL_LIST, 236, GH_MAX_MODELS * FH_SM, COLOR_BG);
+  if (g_gh_model_count > 0)
+  {
+    for (int i = 0; i < g_gh_model_count; i++)
+    {
+      int y = GH_Y_MODEL_LIST + i * FH_SM;
+      drawText(2, y, g_gh_model_names[i], FONT_SM, COLOR_FG);
+      char buf[32];
+      snprintf(buf, sizeof(buf), "%.0f  $%.2f", g_gh_model_qty[i], g_gh_model_gross[i]);
+      drawTextRight(238, y, buf, FONT_SM, COLOR_DIM);
+    }
+  }
+  else if (g_gh_loaded)
+  {
+    drawText(2, GH_Y_MODEL_LIST, "  No model data", FONT_SM, COLOR_DIM);
+  }
+
+  tft.fillRect(2, GH_Y_TREND_LIST, 236, GH_MAX_MONTHS * FH_SM + 6, COLOR_BG);
+  if (g_gh_month_count > 0)
+  {
+    float max_qty = 0;
+    for (int i = 0; i < g_gh_month_count; i++)
+      if (g_gh_month_qty[i] > max_qty) max_qty = g_gh_month_qty[i];
+
+    for (int i = 0; i < g_gh_month_count; i++)
+    {
+      int y = GH_Y_TREND_LIST + i * FH_SM;
+      drawText(2, y, g_gh_months[i], FONT_SM, COLOR_FG);
+
+      char qty_buf[16];
+      snprintf(qty_buf, sizeof(qty_buf), "%.0f", g_gh_month_qty[i]);
+      drawTextRight(238, y, qty_buf, FONT_SM, COLOR_ACCENT);
+
+      if (max_qty > 0)
+      {
+        int barX = 60;
+        int barMaxW = 120;
+        int barW = (int)(barMaxW * g_gh_month_qty[i] / max_qty);
+        if (barW > 0)
+        {
+          tft.fillRect(barX, y + 2, barW, FH_SM - 4, COLOR_BAR_FG);
+        }
+      }
+    }
+  }
+  else if (g_gh_loaded)
+  {
+    drawText(2, GH_Y_TREND_LIST, "  No trend data", FONT_SM, COLOR_DIM);
+  }
+
+  drawText(2, GH_Y_STATUS, g_gh_time_buf, FONT_SM, COLOR_DIM);
+  drawTextRight(238, GH_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+
+  tft.endWrite();
+}
+
+void updateDataVllm()
+{
+  tft.startWrite();
+
+  tft.fillRect(2, VLLM_Y_RUN, 236, FH_SM, COLOR_BG);
+  if (g_vllm_running >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Running    %d", g_vllm_running);
+    uint16_t c = (g_vllm_running > 0) ? COLOR_ACCENT : COLOR_FG;
+    drawText(2, VLLM_Y_RUN, buf, FONT_SM, c);
+  }
+  else
+    drawText(2, VLLM_Y_RUN, "Running    --", FONT_SM, COLOR_DIM);
+
+  tft.fillRect(2, VLLM_Y_WAIT, 236, FH_SM, COLOR_BG);
+  if (g_vllm_waiting >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Waiting    %d", g_vllm_waiting);
+    uint16_t c = (g_vllm_waiting > 0) ? COLOR_WARN : COLOR_FG;
+    drawText(2, VLLM_Y_WAIT, buf, FONT_SM, c);
+  }
+  else
+    drawText(2, VLLM_Y_WAIT, "Waiting    --", FONT_SM, COLOR_DIM);
+
+  tft.fillRect(2, VLLM_Y_KV_HDR, 236, FH_SM, COLOR_BG);
+  drawText(2, VLLM_Y_KV_HDR, "-- KV Cache --", FONT_SM, COLOR_DIM);
+  if (g_vllm_kv_pct >= 0)
+  {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.1f%%", g_vllm_kv_pct);
+    drawTextRight(238, VLLM_Y_KV_HDR, buf, FONT_SM, getBarColor((int)g_vllm_kv_pct));
+  }
+
+  tft.fillRect(2, VLLM_Y_KV_PCT, 236, FH_SM, COLOR_BG);
+  if (g_vllm_kv_pct >= 0)
+  {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.1f%%", g_vllm_kv_pct);
+    uint16_t bc = getBarColor((int)g_vllm_kv_pct);
+    drawText(2, VLLM_Y_KV_PCT, buf, FONT_SM, bc);
+  }
+
+  if (g_vllm_kv_pct >= 0)
+  {
+    uint16_t bc = getBarColor((int)g_vllm_kv_pct);
+    tft.fillRect(2, VLLM_Y_KV_BAR, 236, 12, COLOR_BAR_BG);
+    int fillW = (int)((long)236 * (int)g_vllm_kv_pct / 100);
+    if (fillW > 0)
+      tft.fillRect(2, VLLM_Y_KV_BAR, fillW, 12, bc);
+    tft.drawRect(2, VLLM_Y_KV_BAR, 236, 12, COLOR_DIM);
+  }
+
+  int tokY = VLLM_Y_TOKENS;
+  tft.fillRect(2, tokY, 236, 5 * FH_SM, COLOR_BG);
+
+  if (g_vllm_prompt_tokens >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Prompt     %s", formatTokens(g_vllm_prompt_tokens).c_str());
+    drawText(2, tokY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, tokY, "Prompt     --", FONT_SM, COLOR_DIM);
+  tokY += FH_SM;
+
+  if (g_vllm_gen_tokens >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Gen        %s", formatTokens(g_vllm_gen_tokens).c_str());
+    drawText(2, tokY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, tokY, "Gen        --", FONT_SM, COLOR_DIM);
+  tokY += FH_SM;
+
+  if (g_vllm_requests >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Requests   %d", g_vllm_requests);
+    drawText(2, tokY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, tokY, "Requests   --", FONT_SM, COLOR_DIM);
+  tokY += FH_SM;
+
+  if (g_vllm_prefix_hit_rate >= 0)
+  {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "Pfx Cache  %.1f%%", g_vllm_prefix_hit_rate);
+    drawText(2, tokY, buf, FONT_SM, COLOR_ACCENT);
+  }
+  else
+    drawText(2, tokY, "Pfx Cache  --", FONT_SM, COLOR_DIM);
+  tokY += FH_SM;
+
+  tft.fillRect(2, VLLM_Y_LATENCY, 236, VLLM_Y_STATUS - 4 - VLLM_Y_LATENCY, COLOR_BG);
+  drawText(2, VLLM_Y_LATENCY, "-- Latency (avg) --", FONT_SM, COLOR_DIM);
+
+  int latY = VLLM_Y_LATENCY + FH_SM + 1;
+
+  if (g_vllm_ttft_sum >= 0 && g_vllm_ttft_count > 0)
+  {
+    char buf[32];
+    float avg = g_vllm_ttft_sum / g_vllm_ttft_count;
+    if (avg < 1.0f)
+      snprintf(buf, sizeof(buf), "TTFT       %.0fms", avg * 1000.0f);
+    else
+      snprintf(buf, sizeof(buf), "TTFT       %.2fs", avg);
+    drawText(2, latY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, latY, "TTFT       --", FONT_SM, COLOR_DIM);
+  latY += FH_SM;
+
+  if (g_vllm_itl_sum >= 0 && g_vllm_itl_count > 0)
+  {
+    char buf[32];
+    float avg = g_vllm_itl_sum / g_vllm_itl_count;
+    if (avg < 1.0f)
+      snprintf(buf, sizeof(buf), "ITL        %.1fms", avg * 1000.0f);
+    else
+      snprintf(buf, sizeof(buf), "ITL        %.2fs", avg);
+    float tps = (avg > 0) ? 1.0f / avg : 0;
+    char buf2[16];
+    snprintf(buf2, sizeof(buf2), "%.0ft/s", tps);
+    drawText(2, latY, buf, FONT_SM, COLOR_FG);
+    drawTextRight(238, latY, buf2, FONT_SM, COLOR_ACCENT);
+  }
+  else
+    drawText(2, latY, "ITL        --", FONT_SM, COLOR_DIM);
+  latY += FH_SM;
+
+  if (g_vllm_e2e_sum >= 0 && g_vllm_e2e_count > 0)
+  {
+    char buf[32];
+    float avg = g_vllm_e2e_sum / g_vllm_e2e_count;
+    if (avg < 1.0f)
+      snprintf(buf, sizeof(buf), "E2E        %.0fms", avg * 1000.0f);
+    else
+      snprintf(buf, sizeof(buf), "E2E        %.1fs", avg);
+    drawText(2, latY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, latY, "E2E        --", FONT_SM, COLOR_DIM);
+  latY += FH_SM;
+
+  if (g_vllm_prefill_sum >= 0 && g_vllm_prefill_count > 0)
+  {
+    char buf[32];
+    float avg = g_vllm_prefill_sum / g_vllm_prefill_count;
+    if (avg < 1.0f)
+      snprintf(buf, sizeof(buf), "Prefill    %.0fms", avg * 1000.0f);
+    else
+      snprintf(buf, sizeof(buf), "Prefill    %.2fs", avg);
+    drawText(2, latY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, latY, "Prefill    --", FONT_SM, COLOR_DIM);
+  latY += FH_SM;
+
+  if (g_vllm_decode_sum >= 0 && g_vllm_decode_count > 0)
+  {
+    char buf[32];
+    float avg = g_vllm_decode_sum / g_vllm_decode_count;
+    if (avg < 1.0f)
+      snprintf(buf, sizeof(buf), "Decode     %.0fms", avg * 1000.0f);
+    else
+      snprintf(buf, sizeof(buf), "Decode     %.1fs", avg);
+    drawText(2, latY, buf, FONT_SM, COLOR_FG);
+  }
+  else
+    drawText(2, latY, "Decode     --", FONT_SM, COLOR_DIM);
+
+  drawText(2, VLLM_Y_STATUS, g_vllm_time_buf, FONT_SM, COLOR_DIM);
+  drawTextRight(238, VLLM_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
 
   tft.endWrite();
 }
@@ -542,6 +969,331 @@ bool fetch_model_usage()
   return true;
 }
 
+float parsePromValue(const char *line)
+{
+  const char *brace = strchr(line, '}');
+  if (!brace) return 0;
+  const char *sp = brace + 1;
+  while (*sp == ' ' || *sp == '\t') sp++;
+  return atof(sp);
+}
+
+bool extractModelName(const char *line, const char *after)
+{
+  const char *p = strstr(line, after);
+  if (!p) return false;
+  p += strlen(after);
+  const char *end = strchr(p, '"');
+  if (!end) return false;
+  int len = (int)(end - p);
+  if (len <= 0) return false;
+
+  const char *slash = strchr(p, '/');
+  if (slash && slash < end)
+  {
+    p = slash + 1;
+    len = (int)(end - p);
+  }
+  if (len > 31) len = 31;
+  memcpy(g_vllm_model, p, len);
+  g_vllm_model[len] = '\0';
+  return true;
+}
+
+bool fetch_vllm_metrics()
+{
+  WiFiClient client;
+  HTTPClient http;
+
+  String url = String("http://") + vllmHost + ":" + String(vllmPort) + "/metrics";
+  Serial.printf("[vllm] URL: %s\n", url.c_str());
+
+  if (!http.begin(client, url))
+  {
+    Serial.println("[vllm] http.begin() FAILED");
+    return false;
+  }
+  http.setTimeout(10000);
+
+  int code = http.GET();
+  Serial.printf("[vllm] HTTP code: %d\n", code);
+  if (code != 200)
+  {
+    if (code < 0)
+      Serial.printf("[vllm] error: %s\n", http.errorToString(code).c_str());
+    http.end();
+    return false;
+  }
+
+  WiFiClient *stream = http.getStreamPtr();
+  if (!stream)
+  {
+    http.end();
+    return false;
+  }
+
+  float prefix_queries = 0, prefix_hits = 0;
+  float req_stop = 0, req_length = 0;
+  bool model_extracted = (g_vllm_model[0] != '\0');
+
+  while (stream->available() || http.connected())
+  {
+    String line = stream->readStringUntil('\n');
+    if (!line) break;
+    line.trim();
+    if (line.length() == 0 || line[0] == '#') continue;
+
+    if (!model_extracted && strstr(line.c_str(), "vllm:num_requests_running{"))
+    {
+      extractModelName(line.c_str(), "model_name=\"");
+      model_extracted = true;
+    }
+
+    if (strstr(line.c_str(), "vllm:num_requests_running{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_running = (int)parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:num_requests_waiting{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_waiting = (int)parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:kv_cache_usage_perc{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_kv_pct = parsePromValue(line.c_str()) * 100.0f;
+    }
+    else if (strstr(line.c_str(), "vllm:prompt_tokens_total{") && !strstr(line.c_str(), "by_source") && !strstr(line.c_str(), "cached") && !strstr(line.c_str(), "recomputed") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_prompt_tokens = (long long)parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:generation_tokens_total{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_gen_tokens = (long long)parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:request_success_total{") && !strstr(line.c_str(), "_created"))
+    {
+      if (strstr(line.c_str(), "finished_reason=\"stop\""))
+        req_stop = parsePromValue(line.c_str());
+      else if (strstr(line.c_str(), "finished_reason=\"length\""))
+        req_length = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:prefix_cache_queries_total{") && !strstr(line.c_str(), "external") && !strstr(line.c_str(), "_created"))
+    {
+      prefix_queries = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:prefix_cache_hits_total{") && !strstr(line.c_str(), "external") && !strstr(line.c_str(), "_created"))
+    {
+      prefix_hits = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:time_to_first_token_seconds_sum{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_ttft_sum = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:time_to_first_token_seconds_count{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_ttft_count = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:inter_token_latency_seconds_sum{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_itl_sum = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:inter_token_latency_seconds_count{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_itl_count = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:e2e_request_latency_seconds_sum{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_e2e_sum = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:e2e_request_latency_seconds_count{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_e2e_count = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:request_prefill_time_seconds_sum{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_prefill_sum = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:request_prefill_time_seconds_count{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_prefill_count = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:request_decode_time_seconds_sum{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_decode_sum = parsePromValue(line.c_str());
+    }
+    else if (strstr(line.c_str(), "vllm:request_decode_time_seconds_count{") && !strstr(line.c_str(), "_created"))
+    {
+      g_vllm_decode_count = parsePromValue(line.c_str());
+    }
+  }
+
+  g_vllm_requests = (int)(req_stop + req_length);
+  if (prefix_queries > 0)
+    g_vllm_prefix_hit_rate = (prefix_hits / prefix_queries) * 100.0f;
+  else
+    g_vllm_prefix_hit_rate = -1;
+
+  http.end();
+  Serial.println("[vllm] OK");
+  return true;
+}
+
+bool fetch_gh_premium()
+{
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  String url = "https://api.github.com/users/" + String(ghUsername) +
+               "/settings/billing/premium_request/usage";
+  Serial.printf("[gh] URL: %s\n", url.c_str());
+
+  if (!http.begin(client, url))
+  {
+    Serial.println("[gh] http.begin() FAILED");
+    return false;
+  }
+  http.addHeader("Authorization", String("Bearer ") + String(ghToken));
+  http.addHeader("X-GitHub-Api-Version", "2026-03-10");
+  http.addHeader("Accept", "application/vnd.github+json");
+  http.setTimeout(15000);
+
+  int code = http.GET();
+  Serial.printf("[gh] HTTP code: %d\n", code);
+  if (code != 200)
+  {
+    if (code < 0)
+      Serial.printf("[gh] error: %s\n", http.errorToString(code).c_str());
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+  http.end();
+  Serial.printf("[gh] body len: %d\n", payload.length());
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err)
+  {
+    Serial.printf("[gh] JSON error: %s\n", err.c_str());
+    return false;
+  }
+
+  g_gh_total_requests = 0;
+  g_gh_total_gross = 0;
+  g_gh_model_count = 0;
+
+  JsonArray items = doc["usageItems"];
+  for (JsonObject item : items)
+  {
+    float qty = item["grossQuantity"].as<float>();
+    float gross = item["grossAmount"].as<float>();
+    g_gh_total_requests += qty;
+    g_gh_total_gross += gross;
+
+    if (qty > 0 && g_gh_model_count < GH_MAX_MODELS)
+    {
+      String model = item["model"].as<String>();
+      if (model.length() > 23) model = model.substring(0, 23);
+      snprintf(g_gh_model_names[g_gh_model_count], 24, "%s", model.c_str());
+      g_gh_model_qty[g_gh_model_count] = qty;
+      g_gh_model_gross[g_gh_model_count] = gross;
+      g_gh_model_count++;
+    }
+  }
+
+  Serial.printf("[gh] total: %.0f reqs, $%.2f, %d models\n", g_gh_total_requests, g_gh_total_gross, g_gh_model_count);
+  return true;
+}
+
+bool fetch_gh_billing()
+{
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  struct tm ti;
+  if (!getLocalTime(&ti))
+  {
+    Serial.println("[gh_bill] getLocalTime FAILED");
+    return false;
+  }
+  int year = ti.tm_year + 1900;
+
+  String url = "https://api.github.com/users/" + String(ghUsername) +
+               "/settings/billing/usage?year=" + String(year);
+  Serial.printf("[gh_bill] URL: %s\n", url.c_str());
+
+  if (!http.begin(client, url))
+  {
+    Serial.println("[gh_bill] http.begin() FAILED");
+    return false;
+  }
+  http.addHeader("Authorization", String("Bearer ") + String(ghToken));
+  http.addHeader("X-GitHub-Api-Version", "2026-03-10");
+  http.addHeader("Accept", "application/vnd.github+json");
+  http.setTimeout(15000);
+
+  int code = http.GET();
+  Serial.printf("[gh_bill] HTTP code: %d\n", code);
+  if (code != 200)
+  {
+    if (code < 0)
+      Serial.printf("[gh_bill] error: %s\n", http.errorToString(code).c_str());
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+  http.end();
+  Serial.printf("[gh_bill] body len: %d\n", payload.length());
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err)
+  {
+    Serial.printf("[gh_bill] JSON error: %s\n", err.c_str());
+    return false;
+  }
+
+  g_gh_month_count = 0;
+
+  float monthMap[12][2] = {};
+  bool monthHasData[12] = {};
+
+  JsonArray items = doc["usageItems"];
+  for (JsonObject item : items)
+  {
+    String product = item["product"].as<String>();
+    if (product != "copilot") continue;
+
+    String dateStr = item["date"].as<String>();
+    int monthIdx = -1;
+    if (dateStr.length() >= 7)
+      monthIdx = atoi(dateStr.substring(5, 7).c_str()) - 1;
+
+    if (monthIdx < 0 || monthIdx > 11) continue;
+
+    float qty = item["quantity"].as<float>();
+    float gross = item["grossAmount"].as<float>();
+    monthMap[monthIdx][0] += qty;
+    monthMap[monthIdx][1] += gross;
+    monthHasData[monthIdx] = true;
+  }
+
+  for (int m = 0; m < 12; m++)
+  {
+    if (!monthHasData[m] || g_gh_month_count >= GH_MAX_MONTHS) continue;
+    snprintf(g_gh_months[g_gh_month_count], 8, "%d-%02d", year, m + 1);
+    g_gh_month_qty[g_gh_month_count] = monthMap[m][0];
+    g_gh_month_gross[g_gh_month_count] = monthMap[m][1];
+    g_gh_month_count++;
+  }
+
+  Serial.printf("[gh_bill] %d months\n", g_gh_month_count);
+  return true;
+}
+
 void fetch_all()
 {
   Serial.println("==== fetch_all START ====");
@@ -566,7 +1318,50 @@ void fetch_all()
     snprintf(g_time_buf, sizeof(g_time_buf), "fetch failed");
   }
 
-  updateData();
+  bool ok3 = fetch_vllm_metrics();
+  Serial.printf("  vllm => %s\n", ok3 ? "OK" : "FAIL");
+
+  if (ok3)
+  {
+    g_vllm_loaded = true;
+    struct tm ti;
+    if (getLocalTime(&ti))
+      snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+    else
+      snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated");
+  }
+  else
+  {
+    snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "fetch failed");
+  }
+
+  bool ok4 = fetch_gh_premium();
+  Serial.printf("  gh_premium => %s\n", ok4 ? "OK" : "FAIL");
+
+  bool ok5 = fetch_gh_billing();
+  Serial.printf("  gh_billing => %s\n", ok5 ? "OK" : "FAIL");
+
+  if (ok4 || ok5)
+  {
+    g_gh_loaded = true;
+    struct tm ti;
+    if (getLocalTime(&ti))
+      snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated %02d:%02d", ti.tm_hour, ti.tm_min);
+    else
+      snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "updated");
+  }
+  else
+  {
+    snprintf(g_gh_time_buf, sizeof(g_gh_time_buf), "fetch failed");
+  }
+
+  if (g_page == 0)
+    updateData();
+  else if (g_page == 1)
+    updateDataVllm();
+  else
+    updateDataGh();
+
   Serial.println("==== fetch_all END ====");
 }
 
@@ -597,11 +1392,13 @@ void setup()
   Serial.printf("SDK: %s  Free heap: %u\n", ESP.getSdkVersion(), ESP.getFreeHeap());
 
   tft.begin();
-  tft.setRotation(2);
+  tft.setRotation(0);
   tft.setBrightness(255);
   Serial.println("TFT init done");
 
   calcLayout();
+  calcLayoutVllm();
+  calcLayoutGh();
   drawLayout();
 
   connect_wifi();
@@ -618,6 +1415,7 @@ void setup()
     Serial.println("NTP FAIL");
 
   pinMode(BOOT_PIN, INPUT_PULLUP);
+  g_page_switch_ms = millis();
 
   Serial.printf("Free heap before fetch: %u\n", ESP.getFreeHeap());
   fetch_all();
@@ -637,6 +1435,25 @@ void updateClock()
     snprintf(g_clock_buf, sizeof(g_clock_buf), "%02d:%02d:%02d", ti.tm_hour, ti.tm_min, ti.tm_sec);
 }
 
+void switchPage()
+{
+  if (g_page == 0)
+  {
+    drawLayout();
+    updateData();
+  }
+  else if (g_page == 1)
+  {
+    drawLayoutVllm();
+    updateDataVllm();
+  }
+  else
+  {
+    drawLayoutGh();
+    updateDataGh();
+  }
+}
+
 void loop()
 {
   updateClock();
@@ -644,7 +1461,7 @@ void loop()
   if (millis() - lastHeartbeat > 10000)
   {
     lastHeartbeat = millis();
-    Serial.printf("[loop] heap=%u wifi=%d\n", ESP.getFreeHeap(), WiFi.status());
+    Serial.printf("[loop] heap=%u wifi=%d page=%d\n", ESP.getFreeHeap(), WiFi.status(), g_page);
   }
 
   struct tm ti;
@@ -657,20 +1474,50 @@ void loop()
     }
   }
 
+  if (g_page == 1 && g_vllm_loaded && millis() - g_gh_last_fetch_ms >= VLLM_REFRESH_MS)
+  {
+    g_gh_last_fetch_ms = millis();
+    if (fetch_vllm_metrics())
+    {
+      struct tm vti;
+      if (getLocalTime(&vti))
+        snprintf(g_vllm_time_buf, sizeof(g_vllm_time_buf), "updated %02d:%02d", vti.tm_hour, vti.tm_min);
+      updateDataVllm();
+    }
+  }
+
+  if (millis() - g_page_switch_ms > PAGE_SWITCH_MS)
+  {
+    g_page = (g_page + 1) % 3;
+    g_page_switch_ms = millis();
+    switchPage();
+  }
+
   bool bootNow = digitalRead(BOOT_PIN);
   if (bootNow == LOW && g_last_boot == HIGH && millis() - g_boot_press_ms > 300)
   {
     g_boot_press_ms = millis();
-    g_rotation = (g_rotation == 2) ? 0 : 2;
+    g_page = (g_page + 1) % 3;
+    g_page_switch_ms = millis();
+    if (g_rotation == 2)
+      g_rotation = 0;
+    else
+      g_rotation = 2;
     tft.setRotation(g_rotation);
     calcLayout();
-    drawLayout();
-    updateData();
+    calcLayoutVllm();
+    calcLayoutGh();
+    switchPage();
   }
   g_last_boot = bootNow;
 
   tft.startWrite();
-  drawTextRight(238, Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+  if (g_page == 0)
+    drawTextRight(238, Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+  else if (g_page == 1)
+    drawTextRight(238, VLLM_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
+  else
+    drawTextRight(238, GH_Y_STATUS, g_clock_buf, FONT_SM, COLOR_DIM);
   tft.endWrite();
 
   delay(1000);
